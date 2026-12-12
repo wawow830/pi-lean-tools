@@ -1,53 +1,46 @@
 # pi-lean-tools
 
-A [pi](https://pi.dev) extension that sends shorter definitions for the built-in tools.
-
-pi describes each built-in tool in a paragraph and then repeats most of it on the parameters. This extension rewrites the outgoing request so each tool has a one-line description and each fact sits on the parameter it is about. Tool names, schemas and behaviour are untouched.
-
-Measured on pi 1.5.2 with `read`, `bash`, `edit`, `write` and `codemode` active, the five definitions drop from 1,851 to 1,214 input tokens per request.
-
-## Install
+Give the model less to read, not more steps to take. This [Pi](https://pi.dev) extension shortens the prompt and tool descriptions. It doesn't hide tools, wrap calls, or require a lookup before acting.
 
 ```bash
 pi install git:github.com/wawow830/pi-lean-tools
-# or try it for one run
-pi -e git:github.com/wawow830/pi-lean-tools
 ```
 
 ## What the model sees
 
+```text
+read   Read text or an image. Continue truncated reads with offset.
+       offset: Starting line (1-based).
+       limit: Maximum lines.
+
+bash   Run a shell command in the working directory.
+       timeout: Seconds; default unlimited.
+
+edit   Replace exact text in one file.
+       edits: Match against the original file. Merge nearby edits.
+       oldText: Unique, non-overlapping match.
+
+write  Create or overwrite a file.
 ```
-read       Read a text file or image.
-  offset   1-indexed line to start from
-  limit    Max lines. Long files are truncated; continue with offset.
 
-bash       Run a bash command in the working directory.
-  timeout  Seconds. No default.
+With `codemode` active, `read` and `bash` also show their script return types. Scripts can call `await tools.<name>(args)` directly. `api()` is optional. The shorter description includes the sandbox limits, output, storage, error handling, options and, when available, `models`.
 
-edit       Replace exact text in one file.
-  edits    Each is matched against the original file, not the result of earlier edits. Merge nearby changes into one.
-  oldText  Exact text; unique in the file and not overlapping another oldText.
-
-write      Create or overwrite a file.
-```
-
-Parameters with no note (`path`, `command`, `content`, `newText`) carry only their name and type. The line pi appends to each description for codemode (`Codemode: tools.read(args) resolves to …`) is kept where it names a return shape (`read`, `bash`) and dropped where it only restates codemode's default of a string (`edit`, `write`).
-
-`codemode` keeps its description except for three things: the sentence about how output is framed (`==> text N/M <==`, `<console_output>`, the temp file `image()` writes), the `models` line, and the note on `code`.
-
-## What is left out
-
-- The exact truncation limits for `read` and `bash` (2,000 lines or 50KB).
-- The list of image formats `read` accepts.
-- `edit`'s advice not to include large unchanged regions.
-- That codemode can reach classifiers and image generation through `models`. Remove the `codemode` entry from `REWRITES` in `index.ts` if you use them.
+The extension removes Pi's generated `<model>` section and extra spacing around project instructions and the working directory. It keeps blank lines inside your Markdown.
 
 ## How it works
 
-The extension handles `before_provider_request` and replaces the `tools` array in the payload. A tool is rewritten only when its top-level parameters are exactly the ones listed in `REWRITES`, and every noted parameter exists. If a pi update changes a tool's shape, that tool is sent with pi's own definition.
+One `context_with_system` hook edits the outgoing copy before Pi formats it for the provider. The registry, transcript, tool implementations and validation rules stay unchanged. Pi's UI can still show the original text.
 
-The rewrite happens after pi builds the request, so pi's own view of its tools (`pi.getAllTools()`, the `<tools>` section of the default system prompt) does not change. An extension that records the payload in an earlier `before_provider_request` handler sees pi's definitions, not these; load this extension first if another one replays requests.
+Only built-ins with a recognized description and parameter schema are shortened. The fingerprints in `index.ts` cover both, excluding the installation path and the separately preserved script return type. If Pi changes a definition, the original goes through until the change is reviewed.
 
-## License
+## Measure
+
+```bash
+npm ci
+npm test
+npm run benchmark
+```
+
+Pi 1.10.0, five OpenAI Responses function definitions: **1,073 → 610 tokens (43.2% less)**. The benchmark counts the serialized tools array with `o200k_base`, using `/pi/docs` for a consistent install path. It excludes the system prompt and isn't a billing estimate. The tokenizer is only used in development.
 
 MIT

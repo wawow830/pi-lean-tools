@@ -1,148 +1,110 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import { leanPayload, leanTool, REWRITES } from "../index.ts";
+import { test } from "node:test";
+import { getCurrentSystemPrompt, getCurrentTools, normalizeContext, type SystemMessage } from "@earendil-works/pi-ai";
+import { stream as anthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { stream as chat } from "@earendil-works/pi-ai/api/openai-completions";
+import { stream as responses } from "@earendil-works/pi-ai/api/openai-responses";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import piLeanTools, { fingerprint, leanMessages, leanTool } from "../index.ts";
+import { measure, piTools } from "./tools.ts";
+import type { ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const nullable = (type: string, description: string) => ({ anyOf: [{ type, description }, { type: "null" }] });
+const tools = piTools();
+const builtins = new Set(tools.map(t => t.name));
+const system: SystemMessage = { role: "system", content: "", timestamp: 0, toolsAdded: tools };
+const model = "<model>\nYou are powered by the model Example (provider: test).\n</model>";
+const cwd = "<cwd>\n/project\n</cwd>";
+const lean = getCurrentTools(leanMessages([system], builtins));
 
-const read = {
-	name: "Read",
-	description:
-		"Read the contents of a file. Supports text files and images.\n\nCodemode: `tools.read(args)` resolves to `string`.",
-	strict: true,
-	input_schema: {
-		type: "object",
-		required: ["path", "offset", "limit"],
-		properties: {
-			path: { type: "string", description: "Path to the file to read (relative or absolute)" },
-			offset: nullable("number", "Line number to start reading from (1-indexed)"),
-			limit: nullable("number", "Maximum number of lines to read"),
-		},
-		additionalProperties: false,
-	},
-};
-
-const edit = {
-	name: "Edit",
-	description: "Edit a single file using exact text replacement.",
-	input_schema: {
-		type: "object",
-		required: ["path", "edits"],
-		properties: {
-			path: { type: "string", description: "Path to the file to edit" },
-			edits: {
-				type: "array",
-				description: "One or more targeted replacements.",
-				items: {
-					type: "object",
-					required: ["oldText", "newText"],
-					properties: {
-						oldText: { type: "string", description: "Exact text for one targeted replacement." },
-						newText: { type: "string", description: "Replacement text for this targeted edit." },
-					},
-					additionalProperties: false,
-				},
-			},
-		},
-		additionalProperties: false,
-	},
-};
-
-describe("leanTool", () => {
-	it("shortens the description and keeps pi's codemode line", () => {
-		const out = leanTool(read);
-		assert.equal(out.description, "Read a text file or image.\n\nCodemode: `tools.read(args)` resolves to `string`.");
-		assert.equal(out.strict, true);
-	});
-
-	it("drops a codemode line that only restates the default", () => {
-		const tool = {
-			name: "Write",
-			description: "Write content to a file.\n\nCodemode: `tools.write(args)` resolves to a string.",
-			input_schema: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
-		};
-		assert.equal(leanTool(tool).description, "Create or overwrite a file.");
-	});
-
-	it("puts notes on the non-null branch and drops the rest", () => {
-		const props = leanTool(read).input_schema.properties;
-		assert.deepEqual(props.path, { type: "string" });
-		assert.deepEqual(props.offset, nullable("number", REWRITES.read.notes!.offset));
-		assert.deepEqual(props.limit, nullable("number", REWRITES.read.notes!.limit));
-	});
-
-	it("reaches into array items", () => {
-		const edits = leanTool(edit).input_schema.properties.edits;
-		assert.equal(edits.description, REWRITES.edit.notes!.edits);
-		assert.deepEqual(edits.items.properties.oldText, { type: "string", description: REWRITES.edit.notes!["edits.oldText"] });
-		assert.deepEqual(edits.items.properties.newText, { type: "string" });
-		assert.deepEqual(edits.items.required, ["oldText", "newText"]);
-	});
-
-	it("leaves the input untouched", () => {
-		const before = structuredClone(read);
-		leanTool(read);
-		assert.deepEqual(read, before);
-	});
-
-	it("keeps a parameter that happens to be named description", () => {
-		const tool = {
-			name: "write",
-			description: "x",
-			input_schema: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
-		};
-		const odd = { ...tool, input_schema: { type: "object", properties: { path: {}, description: { type: "string" } } } };
-		assert.equal(leanTool(odd), odd);
-		assert.equal(leanTool(tool).description, "Create or overwrite a file.");
-	});
-
-	it("skips unknown tools and changed shapes", () => {
-		const other = { name: "grep", description: "Search", input_schema: { type: "object", properties: { pattern: {} } } };
-		assert.equal(leanTool(other), other);
-		const grown = structuredClone(read) as any;
-		grown.input_schema.properties.encoding = { type: "string" };
-		assert.equal(leanTool(grown), grown);
-		const renamed = structuredClone(edit) as any;
-		renamed.input_schema.properties.edits.items.properties = { find: { type: "string" }, newText: { type: "string" } };
-		assert.equal(leanTool(renamed), renamed);
-	});
-
-	it("handles a `parameters` schema", () => {
-		const { input_schema, ...rest } = read;
-		const out = leanTool({ ...rest, parameters: input_schema });
-		assert.deepEqual(out.parameters.properties.path, { type: "string" });
-	});
+test("all Pi declarations shrink without changing names, validation, sampling or originals", () => {
+	const original = piTools();
+	const contract = (value: unknown) => JSON.stringify(value, (key, v) => key === "description" ? undefined : v);
+	assert.equal(contract(lean), contract(original));
+	assert.deepEqual(tools, original);
+	for (const tool of lean) assert.equal(leanTool(tool), tool);
+	for (const row of measure()) {
+		const tool = tools.find(t => t.name === row.tool);
+		assert.ok(row.saved > 0, `${row.tool}: review Pi definition ${tool ? fingerprint(tool) : ""}`);
+	}
 });
 
-describe("leanPayload", () => {
-	it("returns undefined when there is nothing to rewrite", () => {
-		assert.equal(leanPayload(undefined), undefined);
-		assert.equal(leanPayload({ model: "m" }), undefined);
-		assert.equal(leanPayload({ tools: [{ name: "grep", description: "Search", input_schema: { type: "object" } }] }), undefined);
-	});
+test("keeps return types, edit constraints, units and the advertised codemode APIs", () => {
+	const [read, bash, edit, , code] = lean;
+	assert.match(read.description, /Codemode: `string \| .*mimeType/);
+	assert.match(bash.description, /full_output_path\?.*exit_code/);
+	assert.match(JSON.stringify(read.parameters), /1-based/);
+	assert.match(JSON.stringify(bash.parameters), /Seconds/);
+	assert.match(JSON.stringify(edit.parameters), /original file.*non-overlapping|non-overlapping.*original file/);
+	for (const term of ["tools.<name>", "api(", "image(", "models", "classify(", "generateImages(", "@options"]) {
+		assert.ok(code.description.includes(term), term);
+	}
+	const disabled = piTools(false).at(-1)!;
+	assert.notEqual(leanTool(disabled), disabled);
+	assert.doesNotMatch(leanTool(disabled).description, /models/);
+});
 
-	it("rewrites known tools and keeps the rest of the payload", () => {
-		const placeholder = { name: "__pi_deferred_placeholder__", description: "Reserved", defer_loading: true };
-		const out = leanPayload({ model: "m", tools: [read, placeholder] }) as any;
-		assert.equal(out.model, "m");
-		assert.equal(out.tools[0].description.startsWith("Read a text file or image."), true);
-		assert.equal(out.tools[1], placeholder);
-	});
+test("falls back on unknown names, changed units, nested parameters and new codemode instructions", () => {
+	const [, bash, edit, , code] = tools;
+	for (const tool of [
+		...["constructor", "__proto__", "other"].map(name => ({ ...bash, name })),
+		{ ...bash, parameters: JSON.parse(JSON.stringify(bash.parameters).replace("seconds", "milliseconds")) },
+		{ ...edit, parameters: JSON.parse(JSON.stringify(edit.parameters).replaceAll("newText", "replacement")) },
+		{ ...code, description: code.description + "\nNew API" },
+		{ ...bash, description: "Run." },
+	]) assert.equal(leanTool(tool), tool);
+});
 
-	it("rewrites definitions nested under `function`", () => {
-		const { input_schema, ...rest } = read;
-		const out = leanPayload({ tools: [{ type: "function", function: { ...rest, parameters: input_schema } }] }) as any;
-		assert.equal(out.tools[0].type, "function");
-		assert.deepEqual(out.tools[0].function.parameters.properties.path, { type: "string" });
-	});
+test("the extension leaves same-name overrides alone, even with identical definitions", () => {
+	let run!: (event: ContextWithSystemEvent) => { messages: SystemMessage[] };
+	piLeanTools({
+		on(event: string, handler: typeof run) { assert.equal(event, "context_with_system"); run = handler; },
+		getAllTools: () => tools.map(({ name }) => ({ name, sourceInfo: { path: name === "bash" ? "custom.ts" : `builtin:${name}` } })),
+	} as unknown as ExtensionAPI);
+	const [read, bash] = getCurrentTools(run({ type: "context_with_system", messages: [system] }).messages);
+	assert.equal(read.description, lean[0].description);
+	assert.equal(bash, tools[1]);
+});
 
-	it("trims codemode", () => {
-		const codemode = {
-			name: "codemode",
-			description: "Run JavaScript that calls other tools. ...\n- `models`: classifiers and image generation.",
-			input_schema: { type: "object", properties: { code: { type: "string", description: "Raw JavaScript source." } }, required: ["code"] },
-		};
-		const out = (leanPayload({ tools: [codemode] }) as any).tools[0];
-		assert.equal(out.description, REWRITES.codemode.description);
-		assert.deepEqual(out.input_schema.properties.code, { type: "string" });
-	});
+test("removes Pi's model and layout whitespace, not user markdown or literal tags", () => {
+	const body = "# AGENTS.md\n\nKeep this.\n\n" + model;
+	const file = `<project_instructions path="/AGENTS.md">\n${body}\n</project_instructions>`;
+	const project_context = `<project_context>\nProject-specific instructions and guidelines:\n\n${file}\n</project_context>`;
+	const head = { ...system, sections: { preamble: "\n", project_context, model, cwd } };
+	const user = { role: "user" as const, content: model, timestamp: 1 };
+	const out = leanMessages([head, user], builtins);
+	assert.equal(getCurrentSystemPrompt(out), `<project_context>\nProject-specific instructions and guidelines:\n${file}\n</project_context>\n<cwd>/project</cwd>`);
+	assert.equal(out[1], user);
+	assert.equal(head.sections.model, model);
+	assert.equal(getCurrentSystemPrompt(leanMessages([{ ...system, content: body }], builtins)), body);
+});
+
+test("preserves section updates and tool additions and removals mid-conversation", () => {
+	const out = leanMessages([
+		{ ...system, sections: { model, cwd, custom: "hello" } },
+		{ ...system, sections: { model, cwd: "<cwd>\n/new\n</cwd>", custom: null }, toolsAdded: [tools[1]], toolsRemoved: [{ name: "edit" }] },
+	], builtins);
+	assert.equal(getCurrentSystemPrompt(out), "<cwd>/new</cwd>");
+	assert.deepEqual(getCurrentTools(out), lean.filter(t => t.name !== "edit"));
+});
+
+test("Pi sends the lean descriptions through Responses, Chat Completions and Anthropic", async () => {
+	const context = normalizeContext({ messages: [], tools: lean });
+	const openai = openaiProvider().getModels().find(m => m.id === "gpt-6.3-astra")!;
+	const claude = anthropicProvider().getModels()[0];
+	const payloads: string[] = [];
+	const options = {
+		apiKey: "dummy",
+		onPayload(payload: unknown) {
+			payloads.push(JSON.stringify(payload));
+			throw new Error("Stop before HTTP");
+		},
+	};
+	await responses(openai, context, options).result();
+	await chat({ ...openai, api: "openai-completions" }, context, options).result();
+	await anthropic(claude, context, options).result();
+	assert.equal(payloads.length, 3);
+	for (const payload of payloads) {
+		for (const tool of lean) assert.ok(payload.includes(JSON.stringify(tool.description)), tool.name);
+	}
 });

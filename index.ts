@@ -1,155 +1,122 @@
-/**
- * Shorter definitions for pi's built-in tools.
- *
- * pi describes each built-in tool in a paragraph and then repeats most of it on the parameters.
- * This extension rewrites the outgoing request so each tool has a one-line description and each
- * fact sits on the parameter it is about. Schemas, names and behaviour are untouched.
- *
- * A tool is rewritten only when its parameters are exactly the ones listed here, so a pi update
- * that changes a tool's shape falls back to pi's own definition instead of a stale one.
- */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { hash } from "node:crypto";
+import type { SystemMessage, Tool } from "@earendil-works/pi-ai";
+import type { ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-/** pi appends the codemode return shape to each tool description after this marker. */
-const CODEMODE_MARKER = "\n\nCodemode: ";
-/** A codemode line that only restates codemode's default return type. */
-const CODEMODE_DEFAULT = /^\n\nCodemode: `tools\.\w+\(args\)` resolves to a string\.$/;
-
-export interface Rewrite {
-	/** Top-level parameter names the tool must have, no more and no fewer. */
-	params: string[];
-	description: string;
-	/** Parameter notes by path; a dot steps into an object or into an array's items. */
-	notes?: Record<string, string>;
-}
-
-export const REWRITES: Record<string, Rewrite> = {
+// Match Pi's original instructions AND schema. A changed unit or new API can leave every parameter name intact.
+const rewrites = {
 	read: {
-		params: ["path", "offset", "limit"],
-		description: "Read a text file or image.",
-		notes: {
-			offset: "1-indexed line to start from",
-			limit: "Max lines. Long files are truncated; continue with offset.",
-		},
+		original: "2588ab9e95ae052e",
+		description: "Read text or an image. Continue truncated reads with offset.",
 	},
 	bash: {
-		params: ["command", "timeout"],
-		description: "Run a bash command in the working directory.",
-		notes: { timeout: "Seconds. No default." },
+		original: "f4464a5064044389",
+		description: "Run a shell command in the working directory.",
 	},
 	edit: {
-		params: ["path", "edits"],
+		original: "140a90264b10ebf3",
 		description: "Replace exact text in one file.",
-		notes: {
-			edits: "Each is matched against the original file, not the result of earlier edits. Merge nearby changes into one.",
-			"edits.oldText": "Exact text; unique in the file and not overlapping another oldText.",
-		},
 	},
 	write: {
-		params: ["path", "content"],
+		original: "04d7c029b03deecf",
 		description: "Create or overwrite a file.",
 	},
 	codemode: {
-		params: ["code"],
+		original: "2cfcb84782277604",
 		description: [
-			"Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.",
-			"- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.",
-			'- Optional first line: `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`',
-			"",
-			"Globals:",
-			"- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script.",
-			"- `store(key, value)` and `load(key)` keep JSON values across codemode calls.",
-			"- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.",
+			"Raw async JavaScript (no JSON/fences) in QuickJS. No Node, filesystem, network or timers.",
+			"await tools.<name>(args) → text or declared result. Errors throw or appear in result fields. Exit cancels pending calls.",
+			"Lookup: await api(...queries) by tool, namespace or {query, namespace?}.",
+			"Also: ALL_TOOLS, searchTools, describeTool, describeNamespace.",
+			"Output: return, text(value), image(dataUrlOrImageBlock), console.log(...). Stop: exit().",
+			"store(key,value)/load(key): JSON across calls.",
+			'Optional first line: // @options: {"max_output_tokens":10000,"timeout_ms":60000}',
 		].join("\n"),
 	},
 };
 
-type Json = Record<string, unknown>;
+const notes: Record<string, string> = {
+	offset: "Starting line (1-based).",
+	limit: "Maximum lines.",
+	timeout: "Seconds; default unlimited.",
+	edits: "Match against the original file. Merge nearby edits.",
+	oldText: "Unique, non-overlapping match.",
+};
 
-function isObject(value: unknown): value is Json {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+// Only the install path and optional script return annotation vary across installations.
+const returnType = /\n\nCodemode: `tools\.\w+\(args\)` resolves to (`[^\n]+`)\.$/;
+
+export function fingerprint(tool: Tool): string {
+	const base = tool.description
+		.replace(returnType, "")
+		.replace(/When a script does not work as described: [^\n]+codemode\.md\.$/, "");
+	return hash("sha256", JSON.stringify([base, tool.parameters])).slice(0, 16);
 }
 
-/** Copy a JSON schema without its `description` annotations. Property names are kept as they are. */
-function stripDescriptions(schema: unknown): unknown {
-	if (Array.isArray(schema)) return schema.map(stripDescriptions);
-	if (!isObject(schema)) return schema;
-	const out: Json = {};
-	for (const [key, value] of Object.entries(schema)) {
-		if (key === "description") continue;
-		if (key === "properties" && isObject(value)) {
-			out[key] = Object.fromEntries(Object.entries(value).map(([name, prop]) => [name, stripDescriptions(prop)]));
-		} else {
-			out[key] = stripDescriptions(value);
+function shortenNotes(schema: { properties?: Record<string, { description?: string; items?: object }> }) {
+	for (const [name, property] of Object.entries(schema.properties ?? {})) {
+		if (notes[name]) property.description = notes[name];
+		else delete property.description;
+		if (property.items) shortenNotes(property.items);
+	}
+}
+
+export function leanTool(tool: Tool): Tool {
+	if (!Object.hasOwn(rewrites, tool.name)) return tool;
+	const rewrite = rewrites[tool.name as keyof typeof rewrites];
+	const original = fingerprint(tool);
+	const withoutModels = tool.name === "codemode" && original === "c7e7e196c1d42be0";
+	if (original !== rewrite.original && !withoutModels) return tool;
+
+	let description = rewrite.description;
+	if (tool.name === "codemode" && !withoutModels) {
+		description += "\nmodels: getAvailableOfType(type), classify(model,context), generateImages(model,context).";
+	}
+	const output = tool.description.match(returnType)?.[1];
+	if (output) description += `\nCodemode: ${output}`;
+	const parameters = structuredClone(tool.parameters);
+	shortenNotes(parameters);
+	return { ...tool, description, parameters };
+}
+
+function leanSections(input: NonNullable<SystemMessage["sections"]>) {
+	const sections = { ...input };
+	if (sections.model?.match(/^<model>\nYou are powered by the model [^\n]+\.\n<\/model>$/)) delete sections.model;
+	if (sections.preamble?.trim() === "") delete sections.preamble;
+	if (sections.project_context) {
+		sections.project_context = sections.project_context
+			.replace(/(^<project_context>\n[^\n]+|<\/project_instructions>)\n\n(?=<project_instructions path=)/g, "$1\n")
+			.replace(/\n\n<\/project_instructions>(?=\n<(?:project_instructions |\/project_context>))/g, "\n</project_instructions>");
+	}
+	if (sections.cwd) sections.cwd = sections.cwd.replace(/^<cwd>\n([^\n]+)\n<\/cwd>$/, "<cwd>$1</cwd>");
+	return sections;
+}
+
+export function leanMessages(messages: ContextWithSystemEvent["messages"], builtins: Set<string>) {
+	// Pi joins sections with blank lines. Keep named sections when later messages patch them.
+	const patched = messages.some((m, i) => i > 0 && m.role === "system" && m.sections);
+	return messages.map((message, index) => {
+		if (message.role !== "system") return message;
+		const out = { ...message };
+		if (out.toolsAdded) {
+			out.toolsAdded = out.toolsAdded.map((tool) => builtins.has(tool.name) ? leanTool(tool) : tool);
 		}
-	}
-	return out;
-}
-
-/** The schema node a description belongs on: the non-null branch of a nullable, else the node itself. */
-function describable(node: Json): Json {
-	const branches = node.anyOf;
-	if (Array.isArray(branches)) {
-		const branch = branches.find((b) => isObject(b) && b.type !== "null");
-		if (isObject(branch)) return branch;
-	}
-	return node;
-}
-
-function findParam(schema: Json, path: string): Json | undefined {
-	let node: Json = schema;
-	for (const name of path.split(".")) {
-		node = describable(node);
-		if (isObject(node.items)) node = node.items;
-		const props = node.properties;
-		if (!isObject(props) || !isObject(props[name])) return undefined;
-		node = props[name];
-	}
-	return node;
-}
-
-function sameNames(schema: Json, expected: string[]): boolean {
-	if (!isObject(schema.properties)) return false;
-	const actual = Object.keys(schema.properties);
-	return actual.length === expected.length && expected.every((name) => actual.includes(name));
-}
-
-/** Rewrite one tool definition, or return it unchanged when it is not a known tool in its known shape. */
-export function leanTool<T>(tool: T): T {
-	if (!isObject(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") return tool;
-	const rewrite = REWRITES[tool.name.toLowerCase()];
-	const schemaKey = isObject(tool.input_schema) ? "input_schema" : "parameters";
-	const schema = tool[schemaKey];
-	if (!rewrite || !isObject(schema) || !sameNames(schema, rewrite.params)) return tool;
-
-	const lean = stripDescriptions(schema) as Json;
-	for (const [path, note] of Object.entries(rewrite.notes ?? {})) {
-		const param = findParam(lean, path);
-		if (!param) return tool;
-		describable(param).description = note;
-	}
-	const marker = tool.description.indexOf(CODEMODE_MARKER);
-	const codemodeLine = marker >= 0 ? tool.description.slice(marker) : "";
-	const suffix = CODEMODE_DEFAULT.test(codemodeLine) ? "" : codemodeLine;
-	return { ...tool, description: rewrite.description + suffix, [schemaKey]: lean } as T;
-}
-
-/** Rewrite the tools of a provider request. Returns undefined when nothing changed. */
-export function leanPayload(payload: unknown): unknown {
-	if (!isObject(payload) || !Array.isArray(payload.tools)) return undefined;
-	let changed = false;
-	const tools = payload.tools.map((tool: unknown) => {
-		// Chat-completions style providers nest the definition under `function`.
-		const nested = isObject(tool) && isObject(tool.function);
-		const before = nested ? (tool as Json).function : tool;
-		const after = leanTool(before);
-		if (after === before) return tool;
-		changed = true;
-		return nested ? { ...(tool as Json), function: after } : after;
+		if (out.sections) {
+			out.sections = leanSections(out.sections);
+			if (index === 0 && !patched && out.content === "") {
+				out.content = Object.values(out.sections).filter(Boolean).join("\n");
+				delete out.sections;
+			}
+		}
+		return out;
 	});
-	return changed ? { ...payload, tools } : undefined;
 }
 
 export default function piLeanTools(pi: ExtensionAPI) {
-	pi.on("before_provider_request", (event) => leanPayload(event.payload));
+	pi.on("context_with_system", ({ messages }) => {
+		const builtins = new Set<string>();
+		for (const { name, sourceInfo } of pi.getAllTools()) {
+			if (sourceInfo.path === `builtin:${name}`) builtins.add(name);
+		}
+		return { messages: leanMessages(messages, builtins) };
+	});
 }

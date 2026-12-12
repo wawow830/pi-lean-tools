@@ -1,7 +1,7 @@
 {
   "name": "pi-lean-tools",
   "version": "0.3.0",
-  "description": "Pi extension that sends shorter definitions for the built-in tools.",
+  "description": "Shorten Pi’s prompt and built-in tool descriptions without changing how tools are called.",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -19,17 +19,20 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "benchmark": "node test/benchmark.ts"
   },
   "engines": {
     "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": ">=1.10.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "^24.0.0",
+    "gpt-tokenizer": "4.1.2",
     "typescript": "^5.9.3"
   }
 }
